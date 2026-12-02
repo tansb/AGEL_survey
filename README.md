@@ -43,43 +43,43 @@ reference, pipeline stage diagram, and output directory layout.
 
 ### 2. `hst_pipeline/` — HST Reduction & Products Pipeline
 
-Two Python scripts that take raw HST FLC/FLT files through drizzling,
-reprojection, lenstronomy-ready cutout creation, and final postage stamp
-generation. A shared `config.py` and a per-target CSV control all settings
-without touching the scripts themselves.
+Takes raw HST FLC/FLT exposures through screening, drizzling, cross-filter
+alignment, lenstronomy-ready cutouts and postage stamps. Run per target or as a
+resumable batch, from the command line or a small GUI. Your paths and proposals
+live in a `pipeline_settings.yaml` in your data directory, not in the repo.
 
 **Key features:**
-- Downloads FLC/FLT files from MAST, aligns exposures with TweakReg, and
-  drizzles with AstroDrizzle (IR at 0.08″/pix, UV at 0.05″/pix)
-- Reprojects UV frames onto the IR pixel grid and builds a synthetic green
-  channel (`green = sqrt(IR² + UV²)`) for RGB composites
-- Produces lenstronomy-ready HDF5 + FITS cutouts with Sérsic centroid offsets
-- Grayscale, 2-colour, or 3-colour postage stamps depending on filter
-  availability; per-target thumbnail size and colour scale via a CSV config file
-- `Reproject_and_Rescale.ipynb` for the subset of targets where WCS reprojection
-  is insufficient — uses OpenCV template matching and `astroalign` for manual
-  fine-tuning
-- `--steps`, `--target`, `--preview`, and other CLI flags for partial runs and
-  single-target testing
+- Screens exposures (bad exposure time/flags, guiding, streaks, scattered light),
+  then drizzles all proposals of a filter together (IR 0.08″/pix, UV 0.05″/pix)
+- Cosmic-ray handling chosen by the number of exposures per filter (IR and UV/optical
+  paths; L.A.Cosmic for sparse UV data); bright arc cores are protected
+- Aligns the filters of a target to a reference filter (coarse then matched-source)
+- AGEL-named L1/L2/L3 products, UV mosaics on the IR grid, synthetic green channel,
+  HDF5 + FITS cutouts, and grayscale / 2-colour / RGB postage stamps
+- Per-target `pipeline_config.yaml` (inputs) and `README.md` (outputs), plus an
+  `agel-data-compliance` file-name check
 
 **Entry points:**
 | Script | Role |
 |---|---|
-| `hst_pipeline/hst_reduction.py` | Download → drizzle → reproject → synthetic green |
+| `hst_pipeline/batch_runner.py` | Recommended: resumable batch over a proposal's targets |
+| `hst_pipeline/hst_gui.py` | Optional GUI: tracker, stamp tuner, per-target parameters |
+| `hst_pipeline/hst_reduction.py` | Download → screen → drizzle → align → green image |
 | `hst_pipeline/hst_products.py` | Cutouts → offset fitting → postage stamps |
 
 **Quick start:**
 ```bash
 cd hst_pipeline
 conda env create -f environment.yml && conda activate hst-pipeline
-# Edit config.py to set your paths and active proposal
-python hst_reduction.py
-python hst_products.py
+cp pipeline_settings.example.yaml /path/to/data/pipeline_settings.yaml   # edit paths + proposals
+export AGEL_HST_SETTINGS=/path/to/data/pipeline_settings.yaml
+python selftest.py                       # sanity check
+python batch_runner.py --proposal <PID> --seed
+python hst_gui.py                        # optional
 ```
 
-See [hst_pipeline/README.md](hst_pipeline/README.md) for setup instructions,
-the full `config.py` reference, required input file formats, and a walkthrough
-for adding a new proposal.
+See [hst_pipeline/README.md](hst_pipeline/README.md) for setup, settings
+(`CONFIG_README.md` lists every option), input file formats and adding a proposal.
 
 ---
 
@@ -134,12 +134,15 @@ AGEL_survey/
 │   ├── environment.yml
 │   └── requirements.txt
 ├── hst_pipeline/
-│   ├── hst_reduction.py      # download, drizzle, reproject, green channel
+│   ├── batch_runner.py       # resumable batch driver (recommended entry point)
+│   ├── hst_reduction.py      # download, screen, drizzle, align, green channel
 │   ├── hst_products.py       # cutouts, offset fitting, postage stamps
-│   ├── config.py             # all paths and proposal settings — edit first
-│   ├── postage_stamp_config.csv  # per-target thumbnail and colour-scale overrides
-│   ├── targets_template.csv  # template for your per-proposal targets CSV
-│   ├── Reproject_and_Rescale.ipynb  # manual alignment for problem targets
+│   ├── hst_gui.py            # optional GUI (+ gui_backend.py, gui_widgets.py)
+│   ├── config.py, layout.py, pipeline_qc.py, target_config.py, target_log.py, ...
+│   ├── selftest.py           # synthetic checks: run after any code change
+│   ├── pipeline_settings.example.yaml, postage_stamp_config.example.csv,
+│   │   batch_processing_tracker.example.csv, targets_template.csv
+│   ├── CONFIG_README.md      # every setting explained
 │   ├── environment.yml
 │   └── requirements.txt
 └── kcwi_lensfit/
@@ -162,7 +165,7 @@ environments are independent — install them separately.
 | Package | Core extra dependencies |
 |---|---|
 | `agel_xmatch` | `astropy`, `astroquery`, `reproject` |
-| `hst_pipeline` | all of the above + `drizzlepac`, `lenstronomy`, `h5py`, `astroalign`, `opencv-python` |
+| `hst_pipeline` | all of the above + `drizzlepac`, `stwcs`, `photutils`, `astroscrappy`, `lenstronomy`, `h5py`, `pyyaml` (optional: `agel-data-compliance`) |
 | `kcwi_lensfit` | `numpy`, `scipy`, `astropy`, `matplotlib`, `ppxf`, plus Tkinter for the GUI (no MAST account needed) |
 
 > **drizzlepac note:** `drizzlepac` has compiled C extensions. Installing via
@@ -180,19 +183,21 @@ first use to `~/.cache/kcwilensfit`.
 
 ## Data organisation (hst_pipeline)
 
-The HST pipeline expects data laid out as:
+The HST pipeline keeps code and data separate and writes, per target:
 
 ```
 MAIN_DIR/
 └── {AGEL_name}/
+    ├── pipeline_config.yaml  README.md
     └── HST/
-        └── {proposal_id}_{filter}/
-            └── raw_data/    ← FLC/FLT files
+        └── {filter}/                  combined products of that filter
+            └── {proposal_id}_{filter}/    raw FLC/FLT of one proposal
 ```
 
-See the preface note in [hst_pipeline/README.md](hst_pipeline/README.md) for
-the recommended workflow for building this directory tree from a MAST
-observation CSV and the AGEL parent catalogue.
+File names carry every contributing proposal ID, the camera and a data level
+(L1 one visit, L2 mosaic, L3 derived). See the preface note in
+[hst_pipeline/README.md](hst_pipeline/README.md) for building this tree from a
+MAST observation CSV and the AGEL parent catalogue.
 
 ---
 
