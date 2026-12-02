@@ -35,10 +35,12 @@ Single-target examples:
 
 import argparse
 import collections
+import datetime as _dt
 import glob
 import json
 import math
 import os
+import re
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -55,6 +57,7 @@ from astropy.stats import sigma_clipped_stats
 from astropy.visualization import simple_norm
 from astropy.wcs import WCS
 
+import config
 from config import (
     ACTIVE_CAMERA,
     ACTIVE_FILTERS,
@@ -62,40 +65,27 @@ from config import (
     ACTIVE_TARGETS_CSV,
     DATA_DIR,
     DEFAULT_CUTOUT_SIZE_ARCSEC,
-    IR_DRIZZLE_DEFAULTS,
     LENS_PROC_DIR,
     MAIN_DIR,
     OFFSET_NUM_DUP,
     PARENT_CATALOGUE_CSV,
+    DEFAULT_STAMP_CLIMS,
     POSTAGE_STAMP_CONFIG_CSV,
+    STAMP_CLIM_COLUMNS,
     POSTAGE_STAMP_DIR,
     PROPOSAL_CSVS,
-    UV_DRIZZLE_DEFAULTS,
+    RGB_CHANNEL_FILTERS,
+    drizzle_suffix,
+    is_ir_filter,
+    uv_entries,
 )
+import agel_compliance
+import layout
+import target_config as tcfg
+import target_log as tlog
+from agel_targets import read_stamp_config, float_or_none as _float_or_none, resolve_z as _resolve_z, target_coords
 
 # ── Shared helpers ─────────────────────────────────────────────────────────────
-
-def _float_or_none(v):
-    try:
-        if v is None:
-            return None
-        s = str(v).strip()
-        if s == "" or s.lower() in {"none", "nan", "null"}:
-            return None
-        return float(s)
-    except Exception:
-        return None
-
-
-SRC_COLS = ['z_spec_SRC_Spectral_Observations_Tally', 'z_source (from DR2 Redshifts)', 'z_spec_SRC']
-DEF_COLS = ['z_spec_DE_Spectral_Observations_Tally',  'z_deflector (from DR2 Redshifts)',  'z_spec_DE']
-
-
-def _resolve_z(row, src_cols=SRC_COLS, def_cols=DEF_COLS):
-    z_src = next((_float_or_none(row[c]) for c in src_cols if c in row and _float_or_none(row[c]) is not None), None)
-    z_def = next((_float_or_none(row[c]) for c in def_cols if c in row and _float_or_none(row[c]) is not None), None)
-    return z_def, z_src
-
 
 def _load_hdf5_2d(path, dataset=None):
     with h5py.File(path, "r") as f:
@@ -222,6 +212,15 @@ def _size_from_arcsec(size_arcsec, A):
 
 # ── Cutout preview ────────────────────────────────────────────────────────────
 
+def _mosaic_pixel_scale(fits_path):
+    """Pixel scale (arcsec/pixel) of a mosaic, read from its own WCS -- so a cutout is always
+    sized for the image it is cut from, whatever settings produced that mosaic."""
+    from astropy.wcs.utils import proj_plane_pixel_scales
+    with fits.open(fits_path) as hdul:
+        hdu = next(h for h in hdul if h.data is not None and h.data.ndim == 2)
+        return float(np.mean(proj_plane_pixel_scales(WCS(hdu.header)))) * 3600.0
+
+
 def preview_cutouts(targets_df, proposal_id, filters, camera, cutout_size_arcsec=None):
     """
     Display a contact-sheet grid showing the proposed cutout box (red) overlaid
@@ -231,8 +230,8 @@ def preview_cutouts(targets_df, proposal_id, filters, camera, cutout_size_arcsec
     committing to a full batch run. Adjust the value in config.py if any targets
     look too tight or too generous, then re-run the preview to confirm.
     """
-    if cutout_size_arcsec is None:
-        cutout_size_arcsec = DEFAULT_CUTOUT_SIZE_ARCSEC
+    # cutout_size_arcsec=None -> each target's own size from its pipeline_config.yaml
+    # (products.cutout_size_arcsec; the config.py default if it has no file yet)
 
     # Collect targets that have a science file on disk
     entries = []
@@ -240,12 +239,14 @@ def preview_cutouts(targets_df, proposal_id, filters, camera, cutout_size_arcsec
         object_name = row['objname']
         if object_name.endswith('B'):
             continue
+        tcfg.ensure(object_name, MAIN_DIR)           # per-target config (cutout size, pinned coordinates)
+        ra_t, dec_t, _src = target_coords(object_name, row)
         for band in filters:
-            suffix = 'drz' if band == 'F140W' else 'drc'
-            fits_path = MAIN_DIR / f'{object_name}/HST/{proposal_id}_{band}/{object_name}_{band}_{camera}_{suffix}_sci.fits'
-            if fits_path.exists():
-                entries.append((object_name, band, float(row.get('RAJ2000', 0)),
-                                float(row.get('DECJ2000', 0)), str(fits_path)))
+            prod = layout.find_product(MAIN_DIR / object_name, band, object_name)
+            if prod is not None and prod.sci.exists():
+                entries.append((object_name, band, float(ra_t or 0), float(dec_t or 0), str(prod.sci),
+                                cutout_size_arcsec if cutout_size_arcsec is not None
+                                else tcfg.cutout_size_arcsec(object_name)))
                 break  # one band per target is enough for the preview
         else:
             print(f"  [preview] No science FITS found for {object_name} — skipped")
@@ -261,12 +262,12 @@ def preview_cutouts(targets_df, proposal_id, filters, camera, cutout_size_arcsec
     fig, axes = plt.subplots(nrows, ncols, figsize=(4.5 * ncols, 4.5 * nrows),
                              squeeze=False)
 
-    for idx, (object_name, band, ra_deg, dec_deg, fits_path) in enumerate(entries):
+    for idx, (object_name, band, ra_deg, dec_deg, fits_path, cutout_size_arcsec) in enumerate(entries):
         ax = axes[idx // ncols][idx % ncols]
-        pix_scale = 0.08 if band == 'F140W' else 0.05
-        box_pix   = cutout_size_arcsec / pix_scale
 
         try:
+            pix_scale = _mosaic_pixel_scale(fits_path)       # from the mosaic's own WCS
+            box_pix   = cutout_size_arcsec / pix_scale
             with fits.open(fits_path) as hdul:
                 hdu = next(h for h in hdul if h.data is not None and h.data.ndim == 2)
                 w   = WCS(hdu.header)
@@ -306,8 +307,8 @@ def preview_cutouts(targets_df, proposal_id, filters, camera, cutout_size_arcsec
         axes[idx // ncols][idx % ncols].set_visible(False)
 
     fig.suptitle(
-        f'Cutout preview  —  proposed size: {cutout_size_arcsec:.1f}"  (red box)\n'
-        'Adjust DEFAULT_CUTOUT_SIZE_ARCSEC in config.py if needed, then re-run --preview to confirm.',
+        'Cutout preview  —  proposed size per target (red box; products.cutout_size_arcsec)\n'
+        "Edit a target's pipeline_config.yaml (or DEFAULT_CUTOUT_SIZE_ARCSEC in config.py), then re-run --preview.",
         fontsize=10)
     plt.tight_layout()
     plt.show()
@@ -414,52 +415,87 @@ def build_cutout_h5(
 
 
 def run_step1(targets, proposal_id, filters, camera):
+    """Build lenstronomy-ready cutouts of each filter's COMBINED mosaic (all
+    proposals), centred on the lens position from the parent catalogue (the HST
+    CSV position is only a fallback: it can be the field-of-view centre)."""
     print("\n=== STEP 1: Build cutouts ===")
     for row in targets:
         object_name = row['objname']
         if object_name.endswith('B'):
             continue
 
-        ra_deg  = row.get('RAJ2000')
-        dec_deg = row.get('DECJ2000')
+        tlog.begin(object_name, MAIN_DIR, entry_point='hst_products.py (step 1)',
+                   proposal_id=proposal_id, filters=filters, camera=camera)
+        ra_deg, dec_deg, coord_src = target_coords(object_name, row)
         z_def, z_src = _resolve_z(row)
+        pinned_z = tcfg.user_redshifts(object_name)          # redshifts pinned in pipeline_config.yaml
+        if pinned_z is not None:
+            z_def, z_src = pinned_z
+        cutout_arcsec = tcfg.cutout_size_arcsec(object_name)
+        if ra_deg is None:
+            print(f"  {object_name}: no coordinates available — skipping")
+            tlog.warn(object_name, 'cutouts skipped: no coordinates in the parent catalogue or HST CSV')
+            continue
 
         for band in filters:
-            # Must track whatever hst_reduction.py actually drizzled this band
-            # at (IR_DRIZZLE_DEFAULTS / UV_DRIZZLE_DEFAULTS ['pixel_size'] in
-            # config.py) -- a literal 0.08/0.05 here would silently desync
-            # from a changed default and build a cutout of the wrong angular
-            # size (right pixel count, wrong footprint) with no error.
-            pix_scale = IR_DRIZZLE_DEFAULTS['pixel_size'] if band == 'F140W' else UV_DRIZZLE_DEFAULTS['pixel_size']
-            suffix    = 'drz' if band == 'F140W' else 'drc'
-            fits_path = f"{MAIN_DIR}/{object_name}/HST/{proposal_id}_{band}/{object_name}_{band}_{camera}_{suffix}_sci.fits"
-            if not Path(fits_path).exists():
+            prod = layout.find_product(MAIN_DIR / object_name, band, object_name)
+            if prod is None or not prod.sci.exists():
                 print(f"  {object_name} {band}: science FITS not found — skipping")
+                tlog.warn(object_name, f'{band}: science mosaic not found -- cutout skipped')
                 continue
-
-            output_h5 = f"{MAIN_DIR}/{object_name}/HST/{proposal_id}_{band}/{object_name}_{band}_{camera}_cutout_L3.h5"
-            psf_path  = LENS_PROC_DIR / f"psf_model_{band}.h5"
-            weight_path = f"{MAIN_DIR}/{object_name}/HST/{proposal_id}_{band}/{object_name}_{band}_{camera}_{suffix}_wht.fits"
+            fits_path   = str(prod.sci)
+            # pixel scale from the mosaic's own WCS: the cutout always matches the image it is cut from
+            pix_scale = _mosaic_pixel_scale(fits_path)
+            output_h5   = str(prod.path('cutout_h5'))
+            weight_path = str(prod.wht)
+            psf_path    = LENS_PROC_DIR / f"psf_model_{band}.h5"
 
             sc = SkyCoord(ra_deg * u.deg, dec_deg * u.deg)
-            size_pixels = DEFAULT_CUTOUT_SIZE_ARCSEC / pix_scale
+            size_pixels = cutout_arcsec / pix_scale
 
-            print(f"  {object_name} {band}: building cutout ({DEFAULT_CUTOUT_SIZE_ARCSEC}\")")
+            print(f"  {object_name} {band}: building cutout ({cutout_arcsec}\") centred on "
+                  f"{sc.ra.deg:.5f}, {sc.dec.deg:+.5f} ({coord_src})")
             build_cutout_h5(
                 fits_path, output_h5,
-                size_pixels=size_pixels, size_arcsec=DEFAULT_CUTOUT_SIZE_ARCSEC,
+                size_pixels=size_pixels, size_arcsec=cutout_arcsec,
                 center_ra=sc.ra.deg, center_dec=sc.dec.deg,
                 psf_path=str(psf_path) if psf_path.exists() else None,
                 weight_path=weight_path if Path(weight_path).exists() else None,
                 overwrite=True, save_fits_with_header=True,
                 z_src=z_src, z_def=z_def,
             )
+            sec = f'{band} (PIDs {"+".join(prod.pids)}) — cutout (step 1)'
+            tlog.set_items(object_name, sec, camera=prod.camera, cutout_size_arcsec=cutout_arcsec,
+                           cutout_size_pixels=int(size_pixels), pixel_scale_arcsec=pix_scale,
+                           center_ra_dec_deg=f'{sc.ra.deg:.6f}, {sc.dec.deg:+.6f}',
+                           center_source=coord_src,
+                           z_source=z_src if z_src is not None else 'n/a (stored as -1)',
+                           z_deflector=z_def if z_def is not None else 'n/a (stored as -1)')
+            tlog.set_item(object_name, sec, 'Science image', f'{prod.dir.name}/{prod.sci.name}')
+            tlog.set_item(object_name, sec, 'Weight map',
+                          Path(weight_path).name if Path(weight_path).exists() else 'none found')
+            tlog.set_item(object_name, sec, 'PSF model',
+                          psf_path.name if psf_path.exists() else f'none found at {psf_path}')
+            tlog.set_item(object_name, sec, 'Output cutout', f'{prod.dir.name}/{Path(output_h5).name} (+ .fits)')
+            if not psf_path.exists():
+                tlog.warn(object_name, f'{band}: no PSF model {psf_path.name} in LENS_PROC_DIR '
+                                       '-- cutout built without a PSF')
+            if not Path(weight_path).exists():
+                tlog.warn(object_name, f'{band}: no weight map found -- cutout built without one')
 
 # ── Step 2: Offset fitter ──────────────────────────────────────────────────────
 
-def _import_data(object_name, propno, band, camera):
-    data_file = DATA_DIR / f"{object_name}/HST/{propno}_{band}/{object_name}_{band}_{camera}_cutout_L3.h5"
-    if not data_file.exists():
+def _cutout_paths(object_name, band):
+    """(h5 path, fits path) of a band's cutout, or (None, None) if no mosaic exists."""
+    prod = layout.find_product(DATA_DIR / object_name, band, object_name)
+    if prod is None:
+        return None, None
+    return prod.path('cutout_h5'), prod.path('cutout_fits')
+
+
+def _import_data(object_name, band):
+    data_file, _ = _cutout_paths(object_name, band)
+    if data_file is None or not data_file.exists():
         return None, None, None
 
     with h5py.File(data_file, 'r') as f:
@@ -547,13 +583,15 @@ def _fit_perturber(object_name, band, camera, kwargs_data, kwargs_psf, mask,
     return ll['n_sersic'], ll['R_sersic'], ll['center_x'], ll['center_y']
 
 
-def _offset_fitter(object_name, propid_list, filter_list, camera_list, num_dup=4):
+def _offset_fitter(object_name, filter_list, num_dup=4):
     print(f"  Fitting offsets: {object_name}")
     data_by_band = {}
-    for i, (propid, band, cam) in enumerate(zip(propid_list, filter_list, camera_list)):
-        kwargs_data, kwargs_psf, kwargs_mask = _import_data(object_name, propid, band, cam)
+    for i, band in enumerate(filter_list):
+        cam = band
+        kwargs_data, kwargs_psf, kwargs_mask = _import_data(object_name, band)
         if kwargs_data is None:
-            print(f"    Skipping {band} {cam} — no cutout file.")
+            print(f"    Skipping {band} — no cutout file.")
+            tlog.warn(object_name, f'{band}: offset fit skipped -- no cutout file')
             return None
 
         mask = _process_lens(kwargs_data, kwargs_psf, kwargs_mask, 1.0, 0, 0)
@@ -566,11 +604,14 @@ def _offset_fitter(object_name, propid_list, filter_list, camera_list, num_dup=4
             xs.append(cx); ys.append(cy)
         data_by_band[i] = (np.mean(xs), np.mean(ys))
 
-    for i, (propid, band, cam) in enumerate(zip(propid_list, filter_list, camera_list)):
+    for i, band in enumerate(filter_list):
         avg_x, avg_y = data_by_band[i]
         print(f"    {band} offset: ra={-avg_x:.4f}  dec={-avg_y:.4f} arcsec")
+        tlog.set_items(object_name, f'{band} — offset fit (step 2)',
+                       ra_shift_arcsec=round(float(-avg_x), 5), dec_shift_arcsec=round(float(-avg_y), 5),
+                       pso_repetitions=num_dup)
 
-        h5_path = DATA_DIR / f"{object_name}/HST/{propid}_{band}/{object_name}_{band}_{cam}_cutout_L3.h5"
+        h5_path, fits_path = _cutout_paths(object_name, band)
         with h5py.File(h5_path, 'a') as f:
             for key in ('ra_shift', 'dec_shift'):
                 if key in f:
@@ -578,7 +619,6 @@ def _offset_fitter(object_name, propid_list, filter_list, camera_list, num_dup=4
             f.create_dataset('ra_shift',  data=-avg_x)
             f.create_dataset('dec_shift', data=-avg_y)
 
-        fits_path = DATA_DIR / f"{object_name}/HST/{propid}_{band}/{object_name}_{band}_{cam}_cutout_L3.fits"
         if fits_path.exists():
             with fits.open(fits_path, mode="update") as hdul:
                 hdul[0].header['RA_SHFT'] = (-avg_x, 'ra shift applied')
@@ -592,9 +632,9 @@ def run_step2(targets, proposal_id, filters, camera):
         target = row['objname']
         if target.endswith('B'):
             continue
-        propid_list = [proposal_id] * len(filters)
-        cam_list    = [camera] * len(filters)
-        _offset_fitter(target, propid_list, filters, cam_list, num_dup=OFFSET_NUM_DUP)
+        tlog.begin(target, MAIN_DIR, entry_point='hst_products.py (step 2)',
+                   proposal_id=proposal_id, filters=filters, camera=camera)
+        _offset_fitter(target, filters, num_dup=tcfg.offset_num_dup(target))
 
 # ── Step 3: Postage stamps ─────────────────────────────────────────────────────
 
@@ -604,26 +644,147 @@ cbar_tick_size = 12
 plt.rc('font', family='serif')
 
 
+# Colours shared by the scalebar and the in-axis target/redshift label (the
+# label text is drawn in the scalebar's colour, on a box of the opposing colour).
+SCALEBAR_COLOR_GRAY = 'k'
+SCALEBAR_COLOR_RGB  = 'white'
+# Background-box opacity: the target/redshift label is semi-transparent; the
+# filter-name labels are opaque white (their original look).
+TARGET_BOX_ALPHA = 0.35
+FILTER_BOX_ALPHA = 1.0
+
+
+def _opposing_color(color):
+    """'white' for dark text colours and 'black' for light ones."""
+    from matplotlib.colors import to_rgb
+    r, g, b = to_rgb(color)
+    return 'white' if (0.2126 * r + 0.7152 * g + 0.0722 * b) < 0.5 else 'black'
+
+
+def _display_name(object_name, ra=None, dec=None):
+    """The AGEL name in the form AGEL######+-######. A name already starting
+    with AGEL just loses its trailing source letter (A/B). Anything else (e.g. a
+    MAST/survey name such as DESJ0206-0114) is rebuilt from the target
+    coordinates with the AGEL convention: HHMMSS and +-DDMMSS, truncated."""
+    name = str(object_name)
+    if name.upper().startswith('AGEL'):
+        return name[:-1] if len(name) > 1 and name[-1] in ('A', 'B') else name
+    try:
+        ra_h = float(ra) / 15.0 + 1e-9
+        dec_f = float(dec)
+    except (TypeError, ValueError):
+        return name
+    hh = int(ra_h); mm = int((ra_h - hh) * 60); ss = int(((ra_h - hh) * 60 - mm) * 60)
+    sign = '-' if dec_f < 0 else '+'
+    d = abs(dec_f) + 1e-9
+    dd = int(d); dm = int((d - dd) * 60); ds = int(((d - dd) * 60 - dm) * 60)
+    return f'AGEL{hh:02d}{mm:02d}{ss:02d}{sign}{dd:02d}{dm:02d}{ds:02d}'
+
+
+# Stamp redshifts come from the parent catalogue: DR2 (confirmed/published) is
+# shown; a value that only exists in the Spectral Observations Tally
+# (unconfirmed/unpublished) is shown too, without any marker. No value -> not shown.
+_Z_COLS = {
+    'src': ('z_source (from DR2 Redshifts)',     'z_spec_SRC_Spectral_Observations_Tally'),
+    'def': ('z_deflector (from DR2 Redshifts)',  'z_spec_DE_Spectral_Observations_Tally'),
+}
+
+
+def _stamp_z(row, kind):
+    """Redshift label for a stamp ('0.714', or None) from one catalogue row."""
+    if row is None:
+        return None
+    dr2_col, tally_col = _Z_COLS[kind]
+    z = _float_or_none(row[dr2_col]) if dr2_col in row else None
+    if z is not None and z > 0:
+        return f'{z:.3f}'
+    z = _float_or_none(row[tally_col]) if tally_col in row else None
+    if z is not None and z > 0:
+        return f'{z:.3f}'
+    return None
+
+
+def _stamp_version():
+    """Creation-date tag appended to stamp filenames, e.g. v.10.12.2026."""
+    return _dt.date.today().strftime('v.%m.%d.%Y')
+
+
+def _add_target_label(ax, display_name, zdef, zsrc1, zsrc2, text_color, size):
+    """Upper-left, one column: AGEL name, then whichever redshifts exist beneath
+    it (zdef/zsrc1/zsrc2 are ready-made strings or None -- None lines are
+    omitted), on a semi-transparent box in the colour opposing the text."""
+    lines = [display_name]
+    if zdef:
+        lines.append(f'z_def = {zdef}')
+    if zsrc2:
+        if zsrc1:
+            lines.append(f'z_src1 = {zsrc1}')
+        lines.append(f'z_src2 = {zsrc2}')
+    elif zsrc1:
+        lines.append(f'z_src = {zsrc1}')
+    ax.text(0.02, 0.98, '\n'.join(lines), color=text_color, size=size,
+            ha='left', va='top', linespacing=1.3, transform=ax.transAxes,
+            bbox=dict(facecolor=_opposing_color(text_color), alpha=TARGET_BOX_ALPHA, edgecolor='none'))
+
+
+def _add_filter_labels(ax, labels, colours, size):
+    """Upper-right, stacked downward, on opaque white boxes."""
+    for i, (label, colour) in enumerate(zip(labels, colours)):
+        ax.text(0.98, 0.98 - i * 0.07, label, color=colour,
+                bbox=dict(facecolor='w', alpha=FILTER_BOX_ALPHA), size=size,
+                ha='right', va='top', transform=ax.transAxes)
+
+
+_FILTER_TOKEN = re.compile(layout.FILTER_RE)
+
+
+def _filters_in_name(name, target):
+    """Filter set encoded in a stamp/RGB file name '{target}_{F1}_{F2}_..._...'."""
+    rest = name[len(target):] if name.startswith(target) else name
+    out = []
+    for tok in rest.split('_'):
+        if _FILTER_TOKEN.fullmatch(tok):
+            out.append(tok)
+        elif out:
+            break
+    return frozenset(out)
+
+
+def _remove_superseded_stamps(output_dir, input_dir, target, filters):
+    """Keep ONE colour stamp per target: when a stamp is made from `filters`, delete
+    this target's earlier stamps (output_dir) and RGB intermediates (input_dir)
+    built from a strict SUBSET of those filters -- e.g. the F140W+F200LP stamp the
+    first proposal's batch run makes before a later proposal adds F814W. Different
+    dated versions of the SAME filter set are kept as version history. Returns the
+    removed file names."""
+    new = frozenset(filters)
+    removed = []
+    for directory, patterns in ((Path(output_dir), (f'{target}_*arcs_image_L3*.png',)),
+                                (Path(input_dir), (f'{target}_*_rgb_cube_L3*.fits', f'{target}_*_RGB_image_L3.png'))):
+        for pat in patterns:
+            for p in sorted(directory.glob(pat)):
+                old = _filters_in_name(p.name, target)
+                if old and old < new:                       # strict subset -> superseded
+                    p.unlink()
+                    removed.append(p.name)
+    return removed
+
+
 def _make_grayscale_postage(img1, output_dir, object_name, ra, dec,
                              zsrc1, zdef, band, zsrc2=None,
-                             thumb_size_arcsec=20, scalebar_size_arcsec=1, clims_set=1,
+                             thumb_size_arcsec=20, scalebar_size_arcsec=1,
                              vmin1=None, vmax1=None, vmin2=None, vmax2=None):
     import aplpy
     fig = plt.figure(figsize=(12, 6))
     f  = aplpy.FITSFigure(img1, figure=fig, subplot=(1, 2, 1), north=True)
     f2 = aplpy.FITSFigure(img1, figure=fig, subplot=(1, 2, 2), north=True)
 
-    if clims_set == 2:
-        default_vmin1, default_vmax1, default_vmin2, default_vmax2 = -0.2, 2, -0.1, 0.4
-    else:
-        default_vmin1, default_vmax1, default_vmin2, default_vmax2 = -0.05, 0.2, -0.05, 0.1
-
-    f.show_grayscale(invert=True,
-                      vmin=default_vmin1 if vmin1 is None else vmin1,
-                      vmax=default_vmax1 if vmax1 is None else vmax1)
-    f2.show_grayscale(invert=True,
-                       vmin=default_vmin2 if vmin2 is None else vmin2,
-                       vmax=default_vmax2 if vmax2 is None else vmax2)
+    if None in (vmin1, vmax1, vmin2, vmax2):
+        raise ValueError(f"{object_name}: grayscale limits vmin_gray1/vmax_gray1/vmin_gray2/vmax_gray2 must all be "
+                         "set in postage_stamp_config.csv")
+    lims1, lims2 = (vmin1, vmax1), (vmin2, vmax2)
+    f.show_grayscale(invert=True, vmin=lims1[0], vmax=lims1[1])
+    f2.show_grayscale(invert=True, vmin=lims2[0], vmax=lims2[1])
 
     img_size = (thumb_size_arcsec * u.arcsec).to(u.deg).value
     for panel in (f, f2):
@@ -631,55 +792,118 @@ def _make_grayscale_postage(img1, output_dir, object_name, ra, dec,
         panel.axis_labels.hide(); panel.tick_labels.hide(); panel.ticks.hide()
         panel.add_scalebar(scalebar_size_arcsec * u.arcsec, label=f'{scalebar_size_arcsec}"', corner='bottom right')
         panel.scalebar.set_font(size=tick_size, weight='medium')
-        panel.scalebar.set(color='k', linewidth=2)
-        panel.ax.text(0.02, 0.93, band, color='k',
-                      bbox=dict(facecolor='w', alpha=1), size=cbar_tick_size,
-                      ha='left', va='bottom', transform=panel.ax.transAxes)
+        panel.scalebar.set(color=SCALEBAR_COLOR_GRAY, linewidth=2)
+        _add_filter_labels(panel.ax, [band], ['k'], cbar_tick_size)
 
-    title = (f'{object_name}     z_def = {zdef}     z_src1 = {zsrc1}     z_src2 = {zsrc2}'
-             if zsrc2 else f'{object_name}    z_def = {zdef}     z_src = {zsrc1}')
-    fig.suptitle(title, size=label_size - (3 if zsrc2 else 0))
+    # Target name + redshifts: once, on the left panel (same size the old figure title used)
+    _add_target_label(f.ax, _display_name(object_name, ra, dec), zdef, zsrc1, zsrc2,
+                      SCALEBAR_COLOR_GRAY, label_size - (3 if zsrc2 else 0))
+
     plt.subplots_adjust(wspace=0.05)
-    plt.savefig(f'{output_dir}/{object_name}_{band}_{thumb_size_arcsec}arcs_image_L3.png', bbox_inches='tight')
+    out_name = f'{output_dir}/{object_name}_{band}_{thumb_size_arcsec}arcs_image_L3_{_stamp_version()}.png'
+    plt.savefig(out_name, bbox_inches='tight')
     plt.close(fig)
+    superseded = _remove_superseded_stamps(output_dir, output_dir, object_name, [band])
+
+    sec = 'Postage stamp (step 3)'
+    tlog.set_items(object_name, sec, stamp_type='grayscale (two stretches of one image)', filter=band,
+                   image=Path(img1).name, thumbnail_size_arcsec=thumb_size_arcsec,
+                   scalebar_arcsec=scalebar_size_arcsec)
+    tlog.set_items(object_name, sec, target_label=_display_name(object_name, ra, dec),
+                   z_deflector_label=zdef or 'not shown (no value)',
+                   z_source_label=zsrc1 or 'not shown (no value)')
+    tlog.set_item(object_name, sec, 'Grayscale limits (left panel vmin, vmax)', lims1)
+    tlog.set_item(object_name, sec, 'Grayscale limits (right panel vmin, vmax)', lims2)
+    tlog.set_item(object_name, sec, 'Output PNG', Path(out_name).name)
+    if superseded:
+        tlog.set_item(object_name, sec, 'Superseded stamps removed (built from fewer filters)', superseded)
 
 
-_CLIMS = {
-    1:  dict(vmin_r=-0.1, vmax_r=0.8,  vmin_b=-0.01, vmax_b=0.1,  vmin_g=-0.1, vmax_g=1),
-    2:  dict(vmin_r=-0.05, vmax_r=1.1, vmin_b=0.07,  vmax_b=0.7,  vmin_g=-0.05, vmax_g=1.5),
-    3:  dict(vmin_r=0.4,  vmax_r=2.,   vmin_b=0.0,   vmax_b=0.2,  vmin_g=0.5,  vmax_g=2.5),
-    32: dict(vmin_r=0.,   vmax_r=3.,   vmin_b=0.0,   vmax_b=0.15, vmin_g=0.,   vmax_g=5.),
-    4:  dict(vmin_r=-0.6, vmax_r=6.,   vmin_b=-0.01, vmax_b=0.45, vmin_g=-0.9, vmax_g=9.),
-    5:  dict(vmin_r=-0.1, vmax_r=1.5,  vmin_b=0,     vmax_b=0.1,  vmin_g=-0.1, vmax_g=2.),
-    6:  dict(vmin_r=-0.1, vmax_r=1.5,  vmin_b=0,     vmax_b=0.2,  vmin_g=-0.1, vmax_g=2.),
-    7:  dict(vmin_r=0.0,  vmax_r=3.0,  vmin_b=0,     vmax_b=0.25, vmin_g=0.0,  vmax_g=4.),
-    8:  dict(vmin_r=0.0,  vmax_r=3.0,  vmin_b=0,     vmax_b=0.3,  vmin_g=0.0,  vmax_g=4.),
-    9:  dict(vmin_r=-0.7, vmax_r=5.0,  vmin_b=-0.07, vmax_b=0.5,  vmin_g=-0.7, vmax_g=7.),
-    10: dict(vmin_r=-0.03, vmax_r=1.0, vmin_b=-0.1,  vmax_b=1.0,  vmin_g=0.0,  vmax_g=1.3),
-    11: dict(vmin_r=-0.1, vmax_r=2.0,  vmin_b=-0.01, vmax_b=0.2,  vmin_g=-0.1, vmax_g=2.5),
-    12: dict(vmin_r=-0.1, vmax_r=1.5,  vmin_b=-0.02, vmax_b=0.15, vmin_g=-0.15, vmax_g=2.0),
-    13: dict(vmin_r=0.,   vmax_r=1.,   vmin_b=0.,    vmax_b=0.6,  vmin_g=0.,   vmax_g=1.5),
-    14: dict(vmin_r=-0.05, vmax_r=0.6, vmin_b=0.,    vmax_b=0.4,  vmin_g=-0.07, vmax_g=0.8),
-    15: dict(vmin_r=0.,   vmax_r=0.7,  vmin_b=0.,    vmax_b=0.8,  vmin_g=0.,   vmax_g=0.9),
-}
+def _stamp_image(prod):
+    """Single-HDU image of a product for the colour stamps: the `..._img_L{n}.fits` copy that
+    reduction step 3 writes next to every science mosaic. (The native `..._sci_L{n}.fits` carries an
+    extra HDRTAB table HDU, which makes aplpy/reproject refuse it: "More than one HDU is present".)
+    Falls back to the science mosaic if the copy is missing; _make_color_postage then explains."""
+    img = prod.path('img')
+    return img if img.exists() else prod.sci
+
+
+def _require_single_hdu(path):
+    with fits.open(path) as hdul:
+        if len(hdul) != 1:
+            raise RuntimeError(f"{Path(path).name} has {len(hdul)} HDUs; aplpy needs a single-HDU image. Run "
+                               "hst_reduction.py step 3, which writes the single-HDU `..._img_L*.fits` copy.")
+
+
+def _cosmetic_fill_copy(img_path, tmpdir, max_hole_px=1500):
+    """COSMETIC, STAMP-ONLY: write a copy of a single-HDU mosaic into `tmpdir` in which the interior
+    zero-weight patches (e.g. WFC3/IR "blobs", DQ 512, masked on a lone exposure) are painted with the
+    smoothed surrounding light plus noise matched to the sky, so the colour stamp has no dark discs.
+    The science mosaics, weights and cutouts are NEVER changed -- the zero weight stays. Returns the
+    path to use (the original when there is nothing to fill or no weight map)."""
+    from scipy import ndimage
+    img_path = Path(img_path)
+    wht_path = img_path.with_name(img_path.name.replace('_img_', '_wht_'))
+    if wht_path == img_path or not wht_path.exists():
+        return str(img_path)
+    with fits.open(img_path) as h:
+        data = np.array(h[0].data, dtype=float); hdr = h[0].header.copy()
+    wht = fits.getdata(wht_path)
+    if wht.shape != data.shape:
+        return str(img_path)
+    good = (wht > 0) & np.isfinite(data)
+    closed = ndimage.binary_closing(good, structure=np.ones((3, 3)), iterations=20)
+    hole = closed & ~good
+    lab, n = ndimage.label(hole)
+    if n == 0:
+        return str(img_path)
+    size = ndimage.sum(hole, lab, np.arange(1, n + 1))
+    keep = np.concatenate([[False], size <= max_hole_px])
+    hole = keep[lab]
+    if not hole.any():
+        return str(img_path)
+    _, _, sig = sigma_clipped_stats(data[good], sigma=3.0, maxiters=5)
+    use = good.astype(float); sm = float(2.0); filled = np.zeros_like(hole)
+    base = np.zeros_like(data)
+    for _ in range(6):
+        num = ndimage.gaussian_filter(np.where(good, data, 0.0), sm)
+        den = ndimage.gaussian_filter(use, sm)
+        ok = hole & ~filled & (den > 0.05)
+        base[ok] = num[ok] / den[ok]; filled |= ok
+        if not (hole & ~filled).any():
+            break
+        sm *= 1.6
+    rng = np.random.default_rng(0)
+    out = data.copy()
+    out[filled] = base[filled] + rng.normal(0.0, sig, int(filled.sum()))
+    dst = Path(tmpdir) / img_path.name
+    fits.writeto(dst, out.astype(np.float32), hdr, overwrite=True)
+    return str(dst)
 
 
 def _make_color_postage(red, green, blue, input_dir, output_dir,
                         target, ra, dec, filt_labels,
                         zsrc1, zdef, zsrc2=None,
-                        thumb_size_arcsec=20, scalebar_size_arcsec=1, clims_set=1,
-                        clims_override=None):
+                        thumb_size_arcsec=20, scalebar_size_arcsec=1, clims=None):
     import aplpy
-    clims = dict(_CLIMS.get(clims_set, _CLIMS[1]))
-    if clims_override:
-        clims.update({k: v for k, v in clims_override.items() if v is not None})
-    rgb_cube = f'{input_dir}/rgb_cube_L3.fits'
+    need = ['vmin_r', 'vmax_r', 'vmin_g', 'vmax_g', 'vmin_b', 'vmax_b']
+    if not clims or any(clims.get(k) is None for k in need):
+        raise ValueError(f"{target}: colour limits {need} must all be set in postage_stamp_config.csv")
+    clims = {k: float(clims[k]) for k in need}
+    # AGEL-compliant names: aplpy writes {rgb_cube} and {rgb_cube stem}_2d.fits
+    rgb_cube = f'{input_dir}/{target}_{"_".join(filt_labels)}_rgb_cube_L3.fits'
     rgb_img  = f'{input_dir}/{target}_{"_".join(filt_labels)}_RGB_image_L3.png'
 
-    aplpy.make_rgb_cube([red, green, blue], rgb_cube, north=True)
+    for p in (red, green, blue):
+        _require_single_hdu(p)
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix='stamp_fill_') as _tmp:
+        # stamp-only cosmetic fill of interior zero-weight patches (the saved mosaics are untouched)
+        red_in, green_in, blue_in = (_cosmetic_fill_copy(p, _tmp) for p in (red, green, blue))
+        aplpy.make_rgb_cube([red_in, green_in, blue_in], rgb_cube, north=True)
     aplpy.make_rgb_image(rgb_cube, rgb_img, **clims)
 
-    f = aplpy.FITSFigure(f'{input_dir}/rgb_cube_L3_2d.fits')
+    f = aplpy.FITSFigure(rgb_cube.replace('.fits', '_2d.fits'))
     f.show_rgb(rgb_img)
     f.axis_labels.hide(); f.tick_labels.hide(); f.ticks.hide()
 
@@ -687,22 +911,33 @@ def _make_color_postage(red, green, blue, input_dir, output_dir,
     f.recenter(ra, dec, width=img_size, height=img_size)
     f.add_scalebar(scalebar_size_arcsec * u.arcsec, label=f'{scalebar_size_arcsec}"', corner='bottom right')
     f.scalebar.set_font(size=tick_size, weight='medium')
-    f.scalebar.set(color='white', linewidth=2)
+    f.scalebar.set(color=SCALEBAR_COLOR_RGB, linewidth=2)
 
-    title = (f'{target}     z_def = {zdef}     z_src1 = {zsrc1}     z_src2 = {zsrc2}'
-             if zsrc2 else f'{target}    z_def = {zdef}     z_src = {zsrc1}')
-    f.set_title(title, size=tick_size)
-
+    # Target name + redshifts upper-left (scalebar colour on an opposing translucent
+    # box); filter names upper-right on the same translucent box.
+    _add_target_label(f.ax, _display_name(target, ra, dec), zdef, zsrc1, zsrc2,
+                      SCALEBAR_COLOR_RGB, tick_size)
     colours = ['r', 'g', 'b'] if len(filt_labels) == 3 else ['r', 'b']
-    y_positions = [0.95, 0.90, 0.85]
-    for label, colour, ypos in zip(filt_labels, colours, y_positions):
-        f.ax.text(0.02, ypos, label, color=colour,
-                  bbox=dict(facecolor='w', alpha=1), size=cbar_tick_size,
-                  ha='left', va='bottom', transform=f.ax.transAxes)
+    _add_filter_labels(f.ax, filt_labels, colours, cbar_tick_size)
 
-    out_name = f'{output_dir}/{target}_{"_".join(filt_labels)}_{thumb_size_arcsec}arcs_image_L3.png'
+    out_name = f'{output_dir}/{target}_{"_".join(filt_labels)}_{thumb_size_arcsec}arcs_image_L3_{_stamp_version()}.png'
     f.save(out_name, dpi=1200)
     plt.close('all')
+    superseded = _remove_superseded_stamps(output_dir, input_dir, target, filt_labels)
+
+    sec = 'Postage stamp (step 3)'
+    tlog.set_items(target, sec, stamp_type=f'{len(filt_labels)}-colour RGB', filters_r_g_b=filt_labels,
+                   thumbnail_size_arcsec=thumb_size_arcsec, scalebar_arcsec=scalebar_size_arcsec)
+    tlog.set_items(target, sec, target_label=_display_name(target, ra, dec),
+                   z_deflector_label=zdef or 'not shown (no value)',
+                   z_source_label=zsrc1 or 'not shown (no value)',
+                   z_source_2_label=zsrc2 or 'not shown (no value)')
+    tlog.set_item(target, sec, 'Red / green / blue input files',
+                  [Path(red).name, Path(green).name, Path(blue).name])
+    tlog.set_item(target, sec, 'Color limits used (aplpy.make_rgb_image; from postage_stamp_config.csv)', clims)
+    tlog.set_item(target, sec, 'Output PNG', Path(out_name).name)
+    if superseded:
+        tlog.set_item(target, sec, 'Superseded stamps/intermediates removed (built from fewer filters)', superseded)
 
 
 def _cfg_override(cfg_row, col):
@@ -713,7 +948,28 @@ def _cfg_override(cfg_row, col):
     return None if pd.isna(v) else float(v)
 
 
+def _uv_order():
+    """UV/optical filter display order: ALL_PROPOSALS order (F200LP, F606W, F814W, ...)."""
+    return list(dict.fromkeys(b for _, b, _ in uv_entries()))
+
+
 def run_step3(target_filter=None, extra_target_info=None):
+    """Postage stamps (step 3). Any README run section this call opens itself (i.e. when it is
+    called directly, not from batch_runner/main) is closed as complete/failed on the way out;
+    sections opened by the caller are left to the caller.
+    """
+    already_logged = set(tlog.active_targets())
+    try:
+        _run_step3(target_filter, extra_target_info)
+    except BaseException as exc:
+        for t in set(tlog.active_targets()) - already_logged:
+            tlog.finish(t, 'failed', exc)
+        raise
+    for t in set(tlog.active_targets()) - already_logged:
+        tlog.finish(t, 'complete')
+
+
+def _run_step3(target_filter=None, extra_target_info=None):
     """
     target_filter     : if set, only this target is processed (respects --target flag)
     extra_target_info : dict with keys ra/dec/z_src/z_def — used when a target was
@@ -724,10 +980,15 @@ def run_step3(target_filter=None, extra_target_info=None):
         print(f"    (single-target mode: {target_filter})")
 
     # Load per-target config CSV
-    ps_cfg = pd.read_csv(POSTAGE_STAMP_CONFIG_CSV).set_index('objname')
+    ps_cfg = read_stamp_config().set_index('objname')
 
-    # Load parent catalogue for second-source redshifts
-    parent_cat = pd.read_csv(PARENT_CATALOGUE_CSV) if PARENT_CATALOGUE_CSV.exists() else pd.DataFrame()
+    # Parent catalogue: source of the redshifts printed on the stamps (DR2 first,
+    # Spectral-Observations-Tally fallback, no marker), plus the B entry's source z.
+    parent_cat = pd.read_csv(PARENT_CATALOGUE_CSV, low_memory=False) \
+        if PARENT_CATALOGUE_CSV is not None and Path(PARENT_CATALOGUE_CSV).exists() else pd.DataFrame()
+    if parent_cat.empty:
+        print(f"  [WARN] parent catalogue not found at {PARENT_CATALOGUE_CSV} -- redshifts will come "
+              "from the proposal CSV only")
 
     # Load all proposal CSVs and build a lookup: objname → (ra, dec, z_def, z_src)
     target_info = {}
@@ -741,7 +1002,7 @@ def run_step3(target_filter=None, extra_target_info=None):
                 z_def, z_src = _resolve_z(row)
                 target_info[name] = {
                     'ra': row.get('RAJ2000'), 'dec': row.get('DECJ2000'),
-                    'z_def': z_def, 'z_src': z_src,
+                    'z_def': z_def, 'z_src': z_src, 'row': row,
                 }
 
     # Inject CLI-supplied info for targets not covered by any proposal CSV
@@ -768,9 +1029,15 @@ def run_step3(target_filter=None, extra_target_info=None):
             # unguarded .iterdir() below.
             continue
 
+        tcfg.ensure(target, MAIN_DIR)        # so coordinates pinned in pipeline_config.yaml are honoured
         info = target_info.get(target, {})
-        ra   = info.get('ra')
-        dec  = info.get('dec')
+        if info and 'row' not in info:
+            # supplied on the command line (--ra/--dec) for a target in no CSV
+            ra, dec, coord_src = info.get('ra'), info.get('dec'), 'command line'
+        else:
+            # Lens position from the parent catalogue; the HST CSV position (a
+            # possible field-of-view centre) is only a fallback.
+            ra, dec, coord_src = target_coords(target, info.get('row'))
         if ra is None or dec is None:
             print(f"  {target}: no coordinates found — skipping")
             continue
@@ -778,119 +1045,162 @@ def run_step3(target_filter=None, extra_target_info=None):
         z_def = info.get('z_def')
         z_src = info.get('z_src')
 
-        # Look up second-source z (from B entry in parent catalogue)
+        # Stamp redshift labels: parent-catalogue row for this target (first match
+        # if the catalogue has duplicates), else the proposal-CSV row, else
+        # numbers supplied on the command line (shown as given, unstarred).
+        cat_row = None
+        if not parent_cat.empty:
+            m_a = parent_cat[parent_cat['objname'] == target]
+            if len(m_a):
+                cat_row = m_a.iloc[0]
+        z_row = cat_row if cat_row is not None else info.get('row')
+        z_def_txt = _stamp_z(z_row, 'def')
+        z_src_txt = _stamp_z(z_row, 'src')
+        if z_row is None:
+            z_def_txt = f'{info["z_def"]:.3f}' if info.get('z_def') is not None else None
+            z_src_txt = f'{info["z_src"]:.3f}' if info.get('z_src') is not None else None
+
+        # Second-source z (from the B entry in the parent catalogue)
         z_src_2 = None
         if not parent_cat.empty:
             match = parent_cat[parent_cat['objname'] == f'{target[:-1]}B']
             if len(match):
-                z_src_2 = _resolve_z(match.iloc[0])[1]
+                z_src_2 = _stamp_z(match.iloc[0], 'src')
 
         # Per-target postage stamp settings
         cfg_row = ps_cfg.loc[target] if target in ps_cfg.index else None
         thumb_size      = int(cfg_row['thumb_size_arcsec']) if cfg_row is not None else 20
-        clims_set       = int(cfg_row['clims_set'])         if cfg_row is not None else 1
-        alt_run         = bool(cfg_row['alt_run'])           if cfg_row is not None else False
         scalebar_size   = 2
 
-        # Optional per-target color-limit overrides (blank in the CSV = fall back
-        # to the clims_set preset for that specific value)
-        clims_override = {
-            'vmin_r': _cfg_override(cfg_row, 'vmin_r'), 'vmax_r': _cfg_override(cfg_row, 'vmax_r'),
-            'vmin_g': _cfg_override(cfg_row, 'vmin_g'), 'vmax_g': _cfg_override(cfg_row, 'vmax_g'),
-            'vmin_b': _cfg_override(cfg_row, 'vmin_b'), 'vmax_b': _cfg_override(cfg_row, 'vmax_b'),
-        }
-        gray_vmin1 = _cfg_override(cfg_row, 'vmin_gray1')
-        gray_vmax1 = _cfg_override(cfg_row, 'vmax_gray1')
-        gray_vmin2 = _cfg_override(cfg_row, 'vmin_gray2')
-        gray_vmax2 = _cfg_override(cfg_row, 'vmax_gray2')
-
-        # Discover which filters are present for this target
-        filts_list  = []
-        propids_list = []
-        for subdir in sorted(d for d in (target_dir / 'HST').iterdir() if d.is_dir()):
-            parts = subdir.name.split('_')
-            if len(parts) < 2:
+        # Colour limits come from the CSV row only (no built-in presets). A target with no row
+        # at all uses config.DEFAULT_STAMP_CLIMS; a row with a blank limit is an error for
+        # that target (its stamp is skipped, the others continue).
+        if cfg_row is None:
+            lims = dict(DEFAULT_STAMP_CLIMS)
+            print(f"    {target}: no row in postage_stamp_config.csv -- using config.DEFAULT_STAMP_CLIMS")
+        else:
+            lims = {k: _cfg_override(cfg_row, k) for k in STAMP_CLIM_COLUMNS}
+            blank = [k for k, v in lims.items() if v is None]
+            if blank:
+                print(f"    {target}: ERROR -- blank colour limit(s) {blank} in postage_stamp_config.csv; "
+                      "fill them in. Postage stamp skipped.")
                 continue
-            propid, filt = parts[0], parts[1]
-            if filt not in filts_list:
-                filts_list.append(filt)
-                propids_list.append(propid)
+        clims = {k: lims[k] for k in ('vmin_r', 'vmax_r', 'vmin_g', 'vmax_g', 'vmin_b', 'vmax_b')}
+        gray_vmin1, gray_vmax1 = lims['vmin_gray1'], lims['vmax_gray1']
+        gray_vmin2, gray_vmax2 = lims['vmin_gray2'], lims['vmax_gray2']
+
+        # Discover which filters are reduced for this target: combined HST/{filter}/
+        # mosaics (all proposals together), or legacy HST/{pid}_{filter}/ ones for
+        # targets reduced before the combined layout. IR first, then the others.
+        prods = layout.discover_products(target_dir)
+        uv_order = _uv_order()
+        filts_list = sorted(prods, key=lambda b: (not is_ir_filter(b),
+                                                   uv_order.index(b) if b in uv_order else len(uv_order), b))
 
         if not filts_list:
             continue
 
         print(f"  {target}: {filts_list}")
 
-        # Determine camera per filter
-        # KNOWN LIMITATION (see README.md "Known limitations"): a filter not
-        # in this map defaults to 'WFC3' (line below), which is wrong for a
-        # non-WFC3, non-F606W filter -- add it here. The >=3-filter branch
-        # further below additionally hardcodes F140W/F606W/F200LP by name as
-        # red/green/blue; a 3rd+ filter outside that exact set silently
-        # produces no 3-colour image (falls through with nothing matching).
-        cam_map = {'F140W': 'WFC3', 'F200LP': 'WFC3', 'F606W': 'ACS'}
-
+        # Camera per filter is read from the product itself (it was registered in
+        # config.ALL_PROPOSALS when the mosaic was made). The 3-colour channel
+        # assignment comes from config.RGB_CHANNEL_FILTERS. Neither is hardcoded
+        # here; see README.md "Adding a new proposal or filter".
         hst_dir = target_dir / 'HST'
+
+        sec = 'Postage stamp (step 3)'
+        tlog.begin(target, MAIN_DIR, entry_point='hst_products.py (step 3)')
+        tlog.begin_postage(target)
+        tlog.set_items(target, sec, filters_found=[prods[f].label for f in filts_list],
+                       field_of_view_arcsec=thumb_size, coordinate_source=coord_src,
+                       center_ra_dec_deg=f'{float(ra):.6f}, {float(dec):+.6f}')
+        tlog.set_items(target, sec, redshift_source=(
+            "parent catalogue (DR2 plain; Spectral-Observations-Tally-only values marked *)"
+            if cat_row is not None else "proposal CSV / command line (no parent-catalogue row)"))
+
+        def _skip(reason):
+            print(f"    {target}: {reason} -- postage stamp skipped")
+            tlog.warn(target, f'Postage stamp skipped: {reason}')
 
         if len(filts_list) == 1:
             band = filts_list[0]
-            cam  = cam_map.get(band, 'WFC3')
-            propid = propids_list[0]
-            suffix = 'drz' if band == 'F140W' else 'drc'
-            imgs = (list((hst_dir / f'{propid}_{band}').glob(f'*{suffix}_img_L1.fits')) or
-                    list((hst_dir / f'{propid}_{band}').glob(f'*{suffix}_sci.fits')))
-            if not imgs:
-                print(f"    No image file found for {target} {band}")
+            prod = prods[band]
+            img = prod.path('img') if prod.path('img').exists() else prod.sci
+            if not img.exists():
+                _skip(f'no image file found for {band}')
                 continue
             _make_grayscale_postage(
-                str(imgs[0]), str(POSTAGE_STAMP_DIR),
-                target, ra, dec, zsrc1=z_src, zdef=z_def, band=band, zsrc2=z_src_2,
-                thumb_size_arcsec=thumb_size, scalebar_size_arcsec=scalebar_size, clims_set=clims_set,
+                str(img), str(POSTAGE_STAMP_DIR),
+                target, ra, dec, zsrc1=z_src_txt, zdef=z_def_txt, band=band, zsrc2=z_src_2,
+                thumb_size_arcsec=thumb_size, scalebar_size_arcsec=scalebar_size,
                 vmin1=gray_vmin1, vmax1=gray_vmax1, vmin2=gray_vmin2, vmax2=gray_vmax2)
 
         elif len(filts_list) == 2:
             filt1, filt2 = filts_list[0], filts_list[1]
-            cam1  = cam_map.get(filt1, 'WFC3')
-            cam2  = cam_map.get(filt2, 'ACS' if filt2 == 'F606W' else 'WFC3')
-            prop1, prop2 = propids_list[0], propids_list[1]
+            p1, p2 = prods[filt1], prods[filt2]
 
-            if alt_run:
-                # Files written by the standalone 6.5-Reproject_and_Rescale notebook
-                red   = str(hst_dir / f'{prop1}_{filt1}/{target}_{filt1}_L3.fits')
-                green = str(hst_dir / f'{prop1}_{filt1}/{target}_{filt1}_green_L3.fits')
-                blue  = str(hst_dir / f'{prop2}_{filt2}/{target}_{filt2}_L3.fits')
-            else:
-                red   = str(hst_dir / f'{prop1}_{filt1}/{target}_{filt1}_{cam1}_drz_img_L1.fits')
-                green = str(hst_dir / f'{prop2}_{filt2}/{target}_{filt2}_{cam2}_green_img_scaled_L3.fits')
-                blue  = str(hst_dir / f'{prop2}_{filt2}/{target}_{filt2}_{cam2}_drc_img_scaled_L3.fits')
+            # red/blue are plain native-grid bands -- _make_color_postage's
+            # aplpy.make_rgb_cube already reprojects every input onto a
+            # fresh common (north-up) WCS from scratch, so handing it an
+            # already-once-reprojected scaled mosaic here would just
+            # resample it a second, redundant time (extra blur, no
+            # benefit). The native image is correct and sufficient (its single-HDU
+            # `_img_` copy from reduction step 3, via _stamp_image).
+            # green is the one exception: it's the synthetic
+            # sqrt(IR^2+UV^2) blend (run_step4), which only exists
+            # because its two inputs were already pixel-aligned via
+            # run_step3's reprojection -- there's no "native" version of
+            # it, so it keeps that one unavoidable extra resample.
+            red, green, blue = _stamp_image(p1), p2.path('green'), _stamp_image(p2)
 
+            missing = [f.name for f in (red, green, blue) if not Path(f).exists()]
+            if missing:
+                _skip(f'input file(s) missing: {missing}')
+                continue
             _make_color_postage(
-                red, green, blue, str(hst_dir), str(POSTAGE_STAMP_DIR),
+                str(red), str(green), str(blue), str(hst_dir), str(POSTAGE_STAMP_DIR),
                 target, ra, dec, filt_labels=[filt1, filt2],
-                zsrc1=z_src, zdef=z_def, zsrc2=z_src_2,
-                thumb_size_arcsec=thumb_size, scalebar_size_arcsec=scalebar_size, clims_set=clims_set,
-                clims_override=clims_override)
+                zsrc1=z_src_txt, zdef=z_def_txt, zsrc2=z_src_2,
+                thumb_size_arcsec=thumb_size, scalebar_size_arcsec=scalebar_size,
+                clims=clims)
 
         elif len(filts_list) >= 3:
-            # 3-colour: F140W=red, F606W=green (scaled), F200LP=blue (scaled)
-            filt1, filt2, filt3 = 'F140W', 'F606W', 'F200LP'
-            p1 = next((propids_list[i] for i, f in enumerate(filts_list) if f == filt1), None)
-            p2 = next((propids_list[i] for i, f in enumerate(filts_list) if f == filt2), None)
-            p3 = next((propids_list[i] for i, f in enumerate(filts_list) if f == filt3), None)
-            red   = str(hst_dir / f'{p1}_{filt1}/{target}_{filt1}_WFC3_drz_img_L1.fits')
-            green = str(hst_dir / f'{p2}_{filt2}/{target}_{filt2}_ACS_drc_img_scaled_L3.fits')
-            blue  = str(hst_dir / f'{p3}_{filt3}/{target}_{filt3}_WFC3_drc_img_scaled_L3.fits')
+            # 3-colour mapping: each channel takes the first filter from
+            # config.RGB_CHANNEL_FILTERS[channel] that this target actually has
+            # (default: F140W=red, F606W-else-F814W=green, F200LP=blue). All
+            # proposals' exposures of a filter are already combined in one mosaic.
+            chosen = {chan: next((f for f in cands if f in filts_list), None)
+                      for chan, cands in RGB_CHANNEL_FILTERS.items()}
+            if None in chosen.values():
+                _skip(f'filters {filts_list} do not cover every RGB channel in '
+                      f'config.RGB_CHANNEL_FILTERS ({RGB_CHANNEL_FILTERS})')
+                continue
+            filt1, filt2, filt3 = chosen['red'], chosen['green'], chosen['blue']
+
+            # All three channels here are real native bands (no synthetic
+            # blend involved), so aplpy.make_rgb_cube's own from-scratch
+            # reprojection (it always builds a fresh common north-up WCS) is
+            # the only resampling each one needs -- native science mosaics avoid
+            # feeding it an already-once-reprojected scaled file and resampling
+            # a second, redundant time.
+            red, green, blue = (_stamp_image(prods[f]) for f in (filt1, filt2, filt3))
+            missing = [f.name for f in (red, green, blue) if not Path(f).exists()]
+            if missing:
+                _skip(f'input file(s) missing: {missing}')
+                continue
             _make_color_postage(
-                red, green, blue, str(hst_dir), str(POSTAGE_STAMP_DIR),
+                str(red), str(green), str(blue), str(hst_dir), str(POSTAGE_STAMP_DIR),
                 target, ra, dec, filt_labels=[filt1, filt2, filt3],
-                zsrc1=z_src, zdef=z_def, zsrc2=z_src_2,
-                thumb_size_arcsec=thumb_size, scalebar_size_arcsec=scalebar_size, clims_set=clims_set,
-                clims_override=clims_override)
+                zsrc1=z_src_txt, zdef=z_def_txt, zsrc2=z_src_2,
+                thumb_size_arcsec=thumb_size, scalebar_size_arcsec=scalebar_size,
+                clims=clims)
 
 # ── Entry point ────────────────────────────────────────────────────────────────
 
 def main():
     parser = argparse.ArgumentParser(description='HST science-products pipeline')
+    parser.add_argument('--settings', default=None,
+                        help='path to pipeline_settings.yaml (otherwise $AGEL_HST_SETTINGS or ./pipeline_settings.yaml)')
     parser.add_argument('--steps', default='123',
                         help='Steps to run, e.g. "23" to skip cutout building (default: 123)')
     parser.add_argument('--target', default=None,
@@ -904,13 +1214,24 @@ def main():
     parser.add_argument('--z-def', type=float, default=None,
                         help='Deflector redshift (optional; stored as -1 if omitted)')
     parser.add_argument('--proposal-id', default=None,
-                        help='Override ACTIVE_PROPOSAL_ID from config.py for this run')
+                        help='Override active_proposal_id from pipeline_settings.yaml for this run')
     parser.add_argument('--preview', action='store_true',
                         help='Show cutout-size preview grid before running; prompts to confirm')
     args = parser.parse_args()
+    config.require_settings()
     steps = set(args.steps)
 
     proposal_id = args.proposal_id or ACTIVE_PROPOSAL_ID
+    # the targets CSV follows --proposal-id (it used to stay the active proposal's, so a target of another
+    # proposal was reported as 'not found')
+    ACTIVE_TARGETS_CSV = config.PROPOSAL_CSVS.get(str(proposal_id), config.ACTIVE_TARGETS_CSV)
+    # ...and so do the filters/camera (they used to stay the active proposal's, so e.g. --proposal-id 15867
+    # with active_proposal_id 17307 built F606W cutouts again and never the F140W ones)
+    if args.proposal_id and str(args.proposal_id) != str(ACTIVE_PROPOSAL_ID):
+        ACTIVE_FILTERS = config.proposal_filters(proposal_id)
+        ACTIVE_CAMERA = config.proposal_camera(proposal_id)
+    else:
+        ACTIVE_FILTERS, ACTIVE_CAMERA = config.ACTIVE_FILTERS, config.ACTIVE_CAMERA
 
     # ── Build working dataframe and extra_target_info for step 3 ──────────────
     extra_target_info = None   # metadata for run_step3 if target is not in any proposal CSV
@@ -989,20 +1310,39 @@ def main():
 
     # ── Optional cutout preview ───────────────────────────────────────────────
     if args.preview:
-        print(f"\nShowing cutout preview (DEFAULT_CUTOUT_SIZE_ARCSEC = {DEFAULT_CUTOUT_SIZE_ARCSEC}\")...")
+        print("\nShowing cutout preview (each target's own cutout size from its pipeline_config.yaml)...")
         preview_cutouts(df, proposal_id, ACTIVE_FILTERS, ACTIVE_CAMERA)
         ans = input("\nProceed with selected steps? [y/N]: ").strip().lower()
         if ans != 'y':
             print("Aborted.")
             return
 
+    # Per-target README (MAIN_DIR/{objname}/README.md): create or read+summarise
+    # before any step touches the target.
+    for name in df['objname']:
+        if not str(name).endswith('B'):
+            tlog.begin(str(name), MAIN_DIR, entry_point=f'hst_products.py --steps {args.steps}',
+                       proposal_id=proposal_id, filters=ACTIVE_FILTERS, camera=ACTIVE_CAMERA,
+                       steps=args.steps)
+
     # ── Run selected steps ────────────────────────────────────────────────────
-    if '1' in steps:
-        run_step1(df.to_dict('records'), proposal_id, ACTIVE_FILTERS, ACTIVE_CAMERA)
-    if '2' in steps:
-        run_step2(df, proposal_id, ACTIVE_FILTERS, ACTIVE_CAMERA)
-    if '3' in steps:
-        run_step3(target_filter=args.target, extra_target_info=extra_target_info)
+    try:
+        if '1' in steps:
+            run_step1(df.to_dict('records'), proposal_id, ACTIVE_FILTERS, ACTIVE_CAMERA)
+        if '2' in steps:
+            run_step2(df, proposal_id, ACTIVE_FILTERS, ACTIVE_CAMERA)
+        if '3' in steps:
+            run_step3(target_filter=args.target, extra_target_info=extra_target_info)
+    except KeyboardInterrupt as exc:
+        tlog.finish_all('interrupted', exc)
+        raise
+    except BaseException as exc:
+        tlog.finish_all('failed', exc)
+        raise
+    for name in df['objname']:
+        if not str(name).endswith('B'):
+            agel_compliance.log_to_readme(str(name), MAIN_DIR / str(name))
+    tlog.finish_all('complete')
 
     print("\nProducts pipeline complete.")
 

@@ -10,8 +10,9 @@ depend on any of that code being correct -- an independent check should not
 share a bug with the thing it's checking.
 
 Usage:
-    python acceptance_test.py --main-dir local_test_run --target DESJ0206-0114 \
-        --proposal 16773 --camera WFC3
+    python acceptance_test.py --main-dir local_test_run --target DESJ0206-0114 --proposal 16773
+    (the mosaics are found by layout.find_product, so both the combined HST/{filter}/ layout and the
+    older HST/{pid}_{filter}/ one work; --proposal only selects which raw exposures build the flux floor)
 """
 import argparse
 import glob
@@ -25,14 +26,23 @@ from astropy.coordinates import SkyCoord
 from astropy import units as u
 
 import pipeline_qc
+import layout
+from config import drizzle_suffix
 
 
-def find_sci(main_dir, target, propno, band, camera):
-    suffix = 'drz' if band == 'F140W' else 'drc'
-    path = Path(main_dir) / target / 'HST' / f'{propno}_{band}' / f'{target}_{band}_{camera}_{suffix}_sci.fits'
-    if not path.exists():
-        raise FileNotFoundError(path)
-    return path
+def find_sci(main_dir, target, propno, band, camera=None):
+    """Science mosaic of `band` for a target, in whichever layout it was written (combined
+    HST/{band}/ product, or the older HST/{pid}_{band}/ one). `propno` and `camera` are kept
+    only so older calls still work: the product found is the newest on disk for the filter."""
+    prod = layout.find_product(Path(main_dir) / target, band, target)
+    if prod is None or not prod.sci.exists():
+        raise FileNotFoundError(f"no {band} science mosaic under {Path(main_dir) / target / 'HST'}")
+    return prod.sci
+
+
+def wht_of(sci_path):
+    """Weight map next to a science mosaic (..._sci_L2.fits -> ..._wht_L2.fits, or ..._sci.fits -> ..._wht.fits)."""
+    return Path(str(sci_path).replace('_sci_', '_wht_').replace('_sci.fits', '_wht.fits'))
 
 
 def check_1_astrometric_residual(f140_sci, f200_sci):
@@ -160,13 +170,13 @@ def main():
     ap.add_argument('--main-dir', required=True)
     ap.add_argument('--target', required=True)
     ap.add_argument('--proposal', default='16773')
-    ap.add_argument('--camera', default='WFC3')
+    ap.add_argument('--camera', default='WFC3', help='unused (kept for old command lines)')
     args = ap.parse_args()
 
     main_dir = Path(args.main_dir)
     f140_sci = find_sci(main_dir, args.target, args.proposal, 'F140W', args.camera)
     f200_sci = find_sci(main_dir, args.target, args.proposal, 'F200LP', args.camera)
-    f200_wht = Path(str(f200_sci).replace('_sci.fits', '_wht.fits'))
+    f200_wht = wht_of(f200_sci)
 
     print(f"F140W: {f140_sci}")
     print(f"F200LP: {f200_sci}")
@@ -175,14 +185,14 @@ def main():
     n_cr = check_2_cr_detections(f200_sci)
     sigma = check_3_pixel_sigma(f200_sci, f200_wht)
 
-    raw_dir = main_dir / args.target / 'HST' / f'{args.proposal}_F200LP' / 'raw_data'
-    raw_flc = sorted(raw_dir.glob('*flc.fits'))
+    raw_flc = layout.raw_files_of(main_dir / args.target, args.proposal, 'F200LP')
+    raw_dir = layout.raw_pid_dir(main_dir / args.target, args.proposal, 'F200LP')
     if len(raw_flc) == 2:
         protect_sky = pipeline_qc.repeat_detected_protection_mask(
             *[str(p) for p in _prelim_for_floor(raw_flc, f200_sci)],
             match_radius_arcsec=0.15, fwhm=3.0, nsigma=8.0)
         raw_singles = build_raw_single_drizzles(
-            raw_flc, f200_sci, str(main_dir / args.target / 'HST' / f'{args.proposal}_F200LP' / 'floor_check'))
+            raw_flc, f200_sci, str(Path(f200_sci).parent / 'floor_check'))
         check_4_flux_floor(f200_sci, raw_singles, protect_sky)
     else:
         print("\n--- (5) skipped: raw F200LP exposures not found ---")

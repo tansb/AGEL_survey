@@ -17,15 +17,17 @@ import argparse
 import csv
 from pathlib import Path
 
+import layout
 import pipeline_qc
 
 
 def check_target(main_dir, target, proposal, ir_filter, uv_filter):
-    ir_dir = main_dir / target / 'HST' / f'{proposal}_{ir_filter}' / 'raw_data'
-    uv_dir = main_dir / target / 'HST' / f'{proposal}_{uv_filter}' / 'raw_data'
+    ir_dir = layout.raw_pid_dir(main_dir / target, proposal, ir_filter)
+    uv_dir = layout.raw_pid_dir(main_dir / target, proposal, uv_filter)
 
-    ir_raw = sorted(ir_dir.glob('*flt.fits')) if ir_dir.exists() else []
-    uv_raw = sorted(uv_dir.glob('*flc.fits')) if uv_dir.exists() else []
+    # nested HST/{filter}/{pid}_{filter}/ or the older HST/{pid}_{filter}/raw_data/
+    ir_raw = layout.raw_files_of(main_dir / target, proposal, ir_filter)
+    uv_raw = layout.raw_files_of(main_dir / target, proposal, uv_filter)
 
     if not ir_raw and not uv_raw:
         return {'target': target, 'status': 'NO DATA', 'detail': f'{ir_dir} and {uv_dir} not found'}
@@ -93,8 +95,8 @@ def main():
     print()
     print(f"=== SUMMARY: {len(results)} targets in CSV (excluding B entries) ===")
     print(f"  Checked (both filters' raw data present locally): {len(checked)}")
-    print(f"  No local data (need to check /Volumes/AGEL or wherever MAIN_DIR "
-          f"actually points): {len(no_data)}")
+    print(f"  No local data (check where main_dir in your "
+          f"pipeline_settings.yaml points): {len(no_data)}")
     print(f"  Solution classes DIFFER between filters (same misalignment risk "
           f"as DESJ0206-0114): {len(differs)}")
     if differs:
