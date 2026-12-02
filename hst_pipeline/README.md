@@ -41,6 +41,7 @@ Two Python scripts are used for batch processing of HST imaging. A shared config
 | `targets_template.csv` | Empty starting point for a new `{proposal_id}_targets.csv` |
 | `hst_reduction.py` | download → drizzle → reproject → green image |
 | `hst_products.py` | cutouts → offset fitter → postage stamps |
+| `docs/`, `.readthedocs.yaml` | Sphinx documentation for Read the Docs (workflow, CLI and settings reference, API). Build locally: `pip install -r docs/requirements.txt && sphinx-build -b html docs docs/_build` |
 | `CONFIG_README.md` | **What every setting does**: the four config layers, every key of `pipeline_settings.yaml`, `pipeline_config.yaml` and `postage_stamp_config.csv` with its code default, and the defaults that live only in `config.py` |
 | `target_config.py` | creates/reads the per-target INPUT file `pipeline_config.yaml` (see [Per-target config file](#per-target-config-file)) |
 | `target_log.py` | writes the per-target `README.md` of OUTPUTS (see [Per-target README](#per-target-readme)) |
