@@ -1,7 +1,7 @@
 # AGEL Survey Tools
 
 A collection of Python pipelines for processing and analysing data from the
-[AGEL](https://agel.readthedocs.io) gravitational-lens catalogue.
+[AGEL](https://sites.google.com/view/agelsurvey/) gravitational-lens catalogue.
 Three independent packages are included; each has its own environment and README.
 
 ---
